@@ -1,0 +1,277 @@
+# Clube do Livro · Prova 2
+# Sobe tudo com: docker compose up -d --build
+#
+# Redes:
+#   edge-network = fronteira: o que o navegador (ou uma IA) alcança. Pode ter porta publicada.
+#   data-network = dados: o que guarda estado ou carrega trabalho. Nada dela é alcançado de fora.
+#   Ponte: quem recebe da fronteira e consulta os dados fica nas DUAS (nodeweb, nodewebsocket, nodemcp, grafana).
+
+# Tudo que os containers Node têm em comum: a mesma imagem, o .env e a espera pelos dados
+x-node: &node
+  build:
+    context: .
+    dockerfile: docker/node/Dockerfile
+  image: clube-do-livro-node:latest
+  env_file:
+    - .env
+  restart: unless-stopped
+
+x-node-depends: &node-depends
+  postgres-container:
+    condition: service_healthy
+  rabbitmq-container:
+    condition: service_healthy
+  elasticsearch-container:
+    condition: service_healthy
+  redis-container:
+    condition: service_healthy
+
+services:
+
+  # ───────────────────────── FRONTEIRA ─────────────────────────
+
+  # NGINX: serve o public-volume (só leitura) e repassa /api → nodeweb e /socket.io → nodewebsocket
+  nginx-container:
+    build:
+      context: .
+      dockerfile: docker/nginx/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${NGINX_HOST_PORT:-8080}:80"
+    volumes:
+      - public-volume:/var/www/public:ro
+    depends_on:
+      - nodeweb-container
+      - nodewebsocket-container
+      - nodevitecompiler-container
+    networks:
+      - edge-network
+
+  # COMPILADOR DO VITE: "vite build --watch" ESCREVE o public/ no public-volume. Não fala com ninguém (sem rede)
+  nodevitecompiler-container:
+    <<: *node
+    command: npx vite build --watch
+    env_file: []
+    volumes:
+      - public-volume:/app/public
+      - ./resources:/app/resources:ro
+    network_mode: none
+
+  # ───────────────────────── PONTE (fronteira + dados) ─────────────────────────
+
+  # NODEWEB: _web.js → Controllers
+  nodeweb-container:
+    <<: *node
+    command: node _web.js
+    depends_on: *node-depends
+    volumes:
+      - storage-volume:/app/storage/pictures
+    networks:
+      edge-network:
+        aliases: [nodeweb_host]
+      data-network:
+        aliases: [nodeweb_host]
+
+  # NODEWEBSOCKET: _websocket.js → Events (chat:join, chat:message, chat:typing)
+  nodewebsocket-container:
+    <<: *node
+    command: node _websocket.js --exchange=notifications --port=3001
+    depends_on: *node-depends
+    networks:
+      edge-network:
+        aliases: [nodewebsocket_host]
+      data-network:
+        aliases: [nodewebsocket_host]
+
+  # NODEMCP: _mcp.js → Tools. Porta publicada: o harness da IA conecta em http://localhost:3003/mcp
+  nodemcp-container:
+    <<: *node
+    command: node _mcp.js --port=3003
+    depends_on: *node-depends
+    ports:
+      - "${MCP_HOST_PORT:-3003}:3003"
+    networks:
+      edge-network:
+        aliases: [nodemcp_host]
+      data-network:
+        aliases: [nodemcp_host]
+
+  # GRAFANA: lê o Prometheus (data-network) e mostra no navegador (edge-network)
+  grafana-container:
+    image: grafana/grafana:12.1.0
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?Preencha GRAFANA_PASSWORD no .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/provisioning/dashboards/clube-do-livro.json
+    depends_on:
+      - prometheus-container
+    ports:
+      - "${GRAFANA_HOST_PORT:-3002}:3000"
+    volumes:
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana-volume:/var/lib/grafana
+    networks:
+      edge-network:
+        aliases: [grafana_host]
+      data-network:
+        aliases: [grafana_host]
+
+  # ───────────────────────── DADOS (só data-network) ─────────────────────────
+
+  # WORKER da fila save-message: SaveMessageJob grava as mensagens do chat no Postgres
+  nodeworkersavemessage-container:
+    <<: *node
+    command: node _worker.js --queue=save-message
+    depends_on: *node-depends
+    networks:
+      data-network:
+        aliases: [nodeworkersavemessage_host]
+
+  # WORKER da fila sync-elastic: SyncElasticJob é o ÚNICO que escreve no índice do Elasticsearch
+  nodeworkersyncelastic-container:
+    <<: *node
+    command: node _worker.js --queue=sync-elastic
+    depends_on: *node-depends
+    networks:
+      data-network:
+        aliases: [nodeworkersyncelastic_host]
+
+  # COMMAND: efêmero, só com "docker compose run --rm nodecommand-container node _command.js <comando>"
+  nodecommand-container:
+    <<: *node
+    command: node _command.js --help
+    restart: "no"
+    profiles: ["command"]
+    depends_on: *node-depends
+    networks:
+      data-network:
+        aliases: [nodecommand_host]
+
+  postgres-container:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-clube_do_livro}
+      POSTGRES_USER: ${POSTGRES_USER:-clube}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Preencha POSTGRES_PASSWORD no .env}
+      TZ: America/Sao_Paulo
+    # sem "ports": só a data-network alcança o banco
+    volumes:
+      - postgres-volume:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      data-network:
+        aliases: [postgres_host]
+
+  rabbitmq-container:
+    image: rabbitmq:3.13.1-management-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-clube}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Preencha RABBITMQ_PASSWORD no .env}
+    # Só o PAINEL é publicado (para a banca ver filas e exchange). A porta AMQP 5672 NÃO sai da data-network
+    ports:
+      - "${RABBITMQ_PANEL_HOST_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq-volume:/var/lib/rabbitmq
+    healthcheck:
+      # so roda o CLI depois que o proprio servidor criou o .erlang.cookie:
+      # senao o CLI (root) cria o cookie antes e o RabbitMQ cai com eacces no 1o boot
+      test: ["CMD-SHELL", "test -f /var/lib/rabbitmq/.erlang.cookie && rabbitmq-diagnostics -q ping"]
+      interval: 10s
+      timeout: 30s
+      retries: 30
+      start_period: 60s
+    networks:
+      data-network:
+        aliases: [rabbitmq_host]
+
+  elasticsearch-container:
+    image: elasticsearch:9.1.5
+    restart: unless-stopped
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false          # sem senha/HTTPS SÓ porque não tem porta publicada
+      - cluster.routing.allocation.disk.threshold_enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    # sem "ports"
+    volumes:
+      - elastic-volume:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 60s
+    networks:
+      data-network:
+        aliases: [elasticsearch_host]
+
+  redis-container:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    # sem "ports" e sem volume: cache se perde e se refaz
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      data-network:
+        aliases: [redis_host]
+
+  # PROMETHEUS: coleta (pull) o /metrics do nodeweb a cada 5 s, pela data-network. Sem porta publicada
+  prometheus-container:
+    image: prom/prometheus:v3.5.0
+    restart: unless-stopped
+    depends_on:
+      - nodeweb-container
+    volumes:
+      - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-volume:/prometheus
+    networks:
+      data-network:
+        aliases: [prometheus_host]
+
+  # ───────────────────────── DESENVOLVIMENTO (opcional) ─────────────────────────
+
+  # VITE HMR: o segundo modo do Vite (servidor de desenvolvimento com hot reload).
+  # Só sobe com: docker compose --profile dev up -d nodevitehmr-container  → http://localhost:5173
+  nodevitehmr-container:
+    <<: *node
+    command: npx vite --host 0.0.0.0 --port 5173
+    profiles: ["dev"]
+    env_file: []
+    environment:
+      NODE_ENV: development
+      VITE_PROXY_API: http://nodeweb_host:3000
+      VITE_PROXY_WS: http://nodewebsocket_host:3001
+    volumes:
+      - ./resources:/app/resources:ro
+    ports:
+      - "5173:5173"
+    networks:
+      - edge-network
+
+networks:
+  edge-network:
+    name: clube-edge-network
+    driver: bridge
+  data-network:
+    name: clube-data-network
+    driver: bridge
+
+volumes:
+  public-volume:
+  storage-volume:
+  postgres-volume:
+  elastic-volume:
+  rabbitmq-volume:
+  prometheus-volume:
+  grafana-volume:

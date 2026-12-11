@@ -1,0 +1,9 @@
+# O Prometheus BUSCA (pull) as métricas do nodeweb pela data-network, sem passar pelo Nginx
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: nodeweb
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["nodeweb_host:3000"]
